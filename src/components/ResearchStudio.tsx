@@ -12,6 +12,7 @@ import type { AppLanguage, GroundedPlace, GroundedSource } from "../types";
 import { UI_COPY } from "../i18n";
 import { safeExternalUrl } from "../lib/files";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { postJson } from "../lib/api";
 
 interface ResearchStudioProps {
   language: AppLanguage;
@@ -58,18 +59,20 @@ export function ResearchStudio({ language }: ResearchStudioProps) {
     setPlaces([]);
 
     try {
-      const resp = await fetch("/api/research", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJson<{
+        text?: string;
+        sources?: GroundedSource[];
+        places?: GroundedPlace[];
+      }>(
+        "/api/research",
+        {
           query: q,
           mode,
           coords: mode === "maps" ? coords : null,
           language,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Qidiruvda xatolik.");
+        },
+        35000
+      );
       setReport(data.text || "");
       setSources(Array.isArray(data.sources) ? data.sources : []);
       setPlaces(Array.isArray(data.places) ? data.places : []);

@@ -8,6 +8,7 @@ import {
   Upload,
 } from "lucide-react";
 import type { AppLanguage } from "../types";
+import { postJson } from "../lib/api";
 
 interface DataStudioProps {
   language: AppLanguage;
@@ -59,14 +60,18 @@ export function DataStudio({ language }: DataStudioProps) {
     setError(null);
     setIsLoading(true);
     try {
-      const resp = await fetch("/api/data-analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dataset: payload, question, language }),
+      const data = await postJson<Partial<DataAnalysisResult>>(
+        "/api/data-analyze",
+        { dataset: payload, question, language }
+      );
+      setResult({
+        title: data.title || "Tahlil natijasi",
+        summary: data.summary || "",
+        kpis: Array.isArray(data.kpis) ? data.kpis : [],
+        chartTitle: data.chartTitle || "Diagramma",
+        chartData: Array.isArray(data.chartData) ? data.chartData : [],
+        insights: Array.isArray(data.insights) ? data.insights : [],
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Tahlilda xatolik.");
-      setResult(data as DataAnalysisResult);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Server xatoligi.");
     } finally {

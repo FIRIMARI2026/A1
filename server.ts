@@ -119,7 +119,90 @@ function extractErrorInfo(err: unknown): { status: number; message: string } {
         "So'rovlar limiti tugadi (429). Biroz kutib qayta urinib ko'ring.",
     };
   }
+  if (/REQUEST_TIMEOUT|FIRST_CHUNK_TIMEOUT|DEADLINE_EXCEEDED|timed out/i.test(rawMessage)) {
+    return {
+      status: 504,
+      message: "Javob olish vaqti tugadi. Iltimos, qayta urinib ko'ring.",
+    };
+  }
+  if (/not found|404/i.test(rawMessage) && status === 404) {
+    return {
+      status: 404,
+      message: "So'ralgan AI modeli yoki xizmat topilmadi (404). Qayta urinib ko'ring.",
+    };
+  }
   return { status, message: rawMessage.slice(0, 400) };
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  errorCode = "REQUEST_TIMEOUT"
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(errorCode)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function safeParseJson<T>(raw: string | undefined, fallback: T): T {
+  const cleaned = (raw || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned) return fallback;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const objStart = cleaned.indexOf("{");
+    const objEnd = cleaned.lastIndexOf("}");
+    if (objStart >= 0 && objEnd > objStart) {
+      try {
+        return JSON.parse(cleaned.slice(objStart, objEnd + 1)) as T;
+      } catch {
+        // fall through
+      }
+    }
+    const arrStart = cleaned.indexOf("[");
+    const arrEnd = cleaned.lastIndexOf("]");
+    if (arrStart >= 0 && arrEnd > arrStart) {
+      try {
+        return JSON.parse(cleaned.slice(arrStart, arrEnd + 1)) as T;
+      } catch {
+        // fall through
+      }
+    }
+    return fallback;
+  }
+}
+
+async function createFastInteraction(
+  payload: Record<string, unknown>,
+  timeoutMs = 15000
+) {
+  try {
+    return await withTimeout(ai.interactions.create(payload as never), timeoutMs);
+  } catch (err) {
+    if (payload.model !== "gemini-3.5-flash-lite") {
+      return await withTimeout(
+        ai.interactions.create({
+          ...payload,
+          model: "gemini-3.5-flash-lite",
+          generation_config: { thinking_level: "minimal" },
+        } as never),
+        20000
+      );
+    }
+    throw err;
+  }
 }
 
 function buildContentBlocks(text: string, attachments?: AttachmentPayload[]) {
@@ -498,37 +581,79 @@ app.post("/api/code", async (req: Request, res: Response) => {
     return;
   }
 
-  const model = resolveModel(requestedModel, "gemini-4-hydrogen");
+  const model = resolveModel(requestedModel, "gemini-3.5-flash-lite");
+  const thinkingLevel = resolveThinkingLevel(model, "minimal");
 
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders?.();
+  res.write(": connected\n\n");
 
-  try {
-    const userInput =
-      typeof currentCode === "string" && currentCode.trim()
-        ? `Current HTML code:\n\`\`\`html\n${currentCode.slice(0, 60000)}\n\`\`\`\n\nUpdate request: ${promptText}`
-        : promptText;
+  let clientClosed = false;
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
+  });
 
-    const systemInstruction = [
-      "You are AeroX Code Studio, an elite frontend architect and UI engineer.",
-      "Always output a complete, self-contained, single-file HTML5 document (<!doctype html>...) inside one ```html ... ``` code block.",
-      "Include clean modern CSS (or Tailwind CDN if helpful) and vanilla JavaScript with full working interactivity, responsive layout, crisp visual polish, smooth animations, and zero dead buttons.",
-      "Never use external broken image URLs; use clean SVG/Canvas visuals or CSS gradients.",
-      "Do not add extra prose outside the code block except 1-2 short summary lines after the closing fence.",
-      languageInstruction(language),
-    ].join(" ");
+  const userInput =
+    typeof currentCode === "string" && currentCode.trim()
+      ? `Current HTML code:\n\`\`\`html\n${currentCode.slice(0, 60000)}\n\`\`\`\n\nUpdate request: ${promptText}`
+      : promptText;
 
-    const stream = await ai.interactions.create({
-      model,
+  const systemInstruction = [
+    "You are AeroX Code Studio, an elite frontend architect and UI engineer.",
+    "Always output a complete, self-contained, single-file HTML5 document (<!doctype html>...) inside one ```html ... ``` code block.",
+    "Include clean modern CSS (or Tailwind CDN if helpful) and vanilla JavaScript with full working interactivity, responsive layout, crisp visual polish, smooth animations, and zero dead buttons.",
+    "Never use external broken image URLs; use clean SVG/Canvas visuals or CSS gradients.",
+    "Do not add extra prose outside the code block except 1-2 short summary lines after the closing fence.",
+    languageInstruction(language),
+  ].join(" ");
+
+  const openCodeStream = async (
+    targetModel: string,
+    targetThinking: "minimal" | "low" | "medium" | "high" | undefined,
+    timeoutMs: number
+  ) => {
+    const payload: Record<string, unknown> = {
+      model: targetModel,
       input: userInput,
       system_instruction: systemInstruction,
       stream: true,
       store: false,
-    });
+    };
+    if (targetThinking) {
+      payload.generation_config = { thinking_level: targetThinking };
+    }
+    return withTimeout(
+      ai.interactions.create(payload as never) as unknown as Promise<
+        AsyncIterable<Record<string, unknown>>
+      >,
+      timeoutMs,
+      "FIRST_CHUNK_TIMEOUT"
+    );
+  };
 
-    for await (const rawEvent of stream as AsyncIterable<Record<string, unknown>>) {
+  try {
+    let stream: AsyncIterable<Record<string, unknown>>;
+    try {
+      stream = await openCodeStream(
+        model,
+        thinkingLevel,
+        model === "gemini-3.5-flash-lite" ? 20000 : 12000
+      );
+    } catch (firstErr) {
+      if (model !== "gemini-3.5-flash-lite" && !clientClosed) {
+        stream = await openCodeStream("gemini-3.5-flash-lite", "minimal", 20000);
+      } else {
+        throw firstErr;
+      }
+    }
+
+    for await (const rawEvent of stream) {
+      if (clientClosed) break;
       const event = rawEvent as { event_type?: string; delta?: Record<string, unknown> };
       if (
         event.event_type === "step.delta" &&
@@ -540,12 +665,16 @@ app.post("/api/code", async (req: Request, res: Response) => {
       }
     }
 
-    writeSse(res, { type: "done" });
-    res.end();
+    if (!clientClosed) {
+      writeSse(res, { type: "done" });
+      res.end();
+    }
   } catch (err) {
-    const info = extractErrorInfo(err);
-    writeSse(res, { type: "error", message: info.message });
-    res.end();
+    if (!clientClosed) {
+      const info = extractErrorInfo(err);
+      writeSse(res, { type: "error", message: info.message });
+      res.end();
+    }
   }
 });
 
@@ -560,7 +689,7 @@ app.post("/api/analyze", async (req: Request, res: Response) => {
     return;
   }
 
-  const model = resolveModel(requestedModel, "gemini-helium");
+  const model = resolveModel(requestedModel, "gemini-3.5-flash-lite");
   const modeInstructions: Record<string, string> = {
     general:
       "Provide a clear, thorough analysis of the uploaded content with structured headings, key observations, and actionable takeaways.",
@@ -592,6 +721,10 @@ app.post("/api/analyze", async (req: Request, res: Response) => {
       system_instruction: `${modeInstructions[selectedMode]} ${selectedMode === "json" ? "" : languageInstruction(language)}`,
       store: false,
     };
+    const thinking = resolveThinkingLevel(model, "minimal");
+    if (thinking) {
+      requestPayload.generation_config = { thinking_level: thinking };
+    }
 
     if (selectedMode === "json") {
       requestPayload.response_format = {
@@ -600,7 +733,7 @@ app.post("/api/analyze", async (req: Request, res: Response) => {
       };
     }
 
-    const interaction = await ai.interactions.create(requestPayload as never);
+    const interaction = await createFastInteraction(requestPayload, 18000);
     res.json({
       text: interaction.output_text || "",
       mode: selectedMode,
@@ -732,8 +865,9 @@ app.post("/api/podcast-script", async (req: Request, res: Response) => {
   const spB = typeof speakerB === "string" && speakerB.trim() ? speakerB.trim().slice(0, 30) : "Madina";
 
   try {
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
+    const interaction = await createFastInteraction({
+      model: "gemini-3.5-flash-lite",
+      generation_config: { thinking_level: "minimal" },
       input: `Create a lively, engaging 6-turn podcast dialogue between ${spA} and ${spB} about: ${topicText}. Keep each turn concise (1-2 natural sentences). ${languageInstruction(language)}`,
       store: false,
       response_format: {
@@ -752,9 +886,9 @@ app.post("/api/podcast-script", async (req: Request, res: Response) => {
           },
         },
       },
-    } as never);
+    });
 
-    const parsed = JSON.parse(interaction.output_text?.trim() || "[]");
+    const parsed = safeParseJson<unknown[]>(interaction.output_text, []);
     res.json({ dialogue: Array.isArray(parsed) ? parsed : [] });
   } catch (err) {
     const info = extractErrorInfo(err);
@@ -775,24 +909,27 @@ app.post("/api/transcribe", async (req: Request, res: Response) => {
       : "audio/webm";
 
   try {
-    const interaction = await audioAi.interactions.create({
-      model: "gemini-3.5-transcribe",
-      input: [
-        {
-          type: "audio",
-          data,
-          mime_type: safeMime,
-        },
-        {
-          type: "text",
-          text:
-            typeof prompt === "string" && prompt.trim()
-              ? prompt.trim()
-              : "Transcribe this audio accurately in its spoken language.",
-        },
-      ],
-      store: false,
-    } as never);
+    const interaction = await withTimeout(
+      audioAi.interactions.create({
+        model: "gemini-3.5-transcribe",
+        input: [
+          {
+            type: "audio",
+            data,
+            mime_type: safeMime,
+          },
+          {
+            type: "text",
+            text:
+              typeof prompt === "string" && prompt.trim()
+                ? prompt.trim()
+                : "Transcribe this audio accurately in its spoken language.",
+          },
+        ],
+        store: false,
+      } as never),
+      25000
+    );
 
     res.json({ text: interaction.output_text || "" });
   } catch (err) {
@@ -811,7 +948,7 @@ app.post("/api/writer", async (req: Request, res: Response) => {
   }
 
   let systemInstruction = "";
-  let prompt = inputText;
+  const prompt = inputText;
 
   if (task === "translate") {
     systemInstruction = `You are a master literary and technical translator. Translate naturally and accurately into ${String(targetLang || "English")}${
@@ -832,8 +969,9 @@ app.post("/api/writer", async (req: Request, res: Response) => {
   }
 
   try {
-    const interaction = await ai.interactions.create({
-      model: task === "translate" ? "gemini-3.5-flash-lite" : "gemini-helium",
+    const interaction = await createFastInteraction({
+      model: "gemini-3.5-flash-lite",
+      generation_config: { thinking_level: "minimal" },
       input: prompt,
       system_instruction: systemInstruction,
       store: false,
@@ -872,19 +1010,24 @@ app.post("/api/research", async (req: Request, res: Response) => {
     tools.push(mapTool);
   } else {
     tools.push({ type: "google_search" });
-    tools.push({ type: "url_context" });
   }
 
+  const systemInstruction = isMaps
+    ? `You are AeroX Maps Research. Recommend real, verified places with concise comparisons, tips, and why each place stands out. Format in clean Markdown. ${languageInstruction(language)}`
+    : `You are AeroX Deep Research. Produce a well-structured, up-to-date research brief with a concise executive overview, key findings with dates/numbers where available, comparative insights, and balanced conclusions in clean Markdown. ${languageInstruction(language)}`;
+
   try {
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
-      input: queryText,
-      tools: tools as never,
-      system_instruction: isMaps
-        ? `You are AeroX Maps Research. Recommend real, verified places with concise comparisons, tips, and why each place stands out. Format in clean Markdown. ${languageInstruction(language)}`
-        : `You are AeroX Deep Research. Produce a well-structured, up-to-date research brief with a concise executive overview, key findings with dates/numbers where available, comparative insights, and balanced conclusions in clean Markdown. ${languageInstruction(language)}`,
-      store: false,
-    });
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: "gemini-3.5-flash-lite",
+        input: queryText,
+        tools: tools as never,
+        generation_config: { thinking_level: "minimal" },
+        system_instruction: systemInstruction,
+        store: false,
+      }),
+      25000
+    );
 
     const { sources, places } = extractSourcesAndPlaces(
       (interaction.steps as unknown[]) ?? []
@@ -902,7 +1045,7 @@ app.post("/api/research", async (req: Request, res: Response) => {
   }
 });
 
-// 9. Data & Chart Analyzer endpoint (Pro)
+// 9. Data & Chart Analyzer endpoint
 app.post("/api/data-analyze", async (req: Request, res: Response) => {
   const { dataset, question, language } = req.body ?? {};
   const rawData = typeof dataset === "string" ? dataset.trim().slice(0, 60000) : "";
@@ -912,14 +1055,14 @@ app.post("/api/data-analyze", async (req: Request, res: Response) => {
   }
 
   try {
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
+    const interaction = await createFastInteraction({
+      model: "gemini-3.5-flash-lite",
+      generation_config: { thinking_level: "minimal" },
       input: `Analyze the following dataset${
         question && typeof question === "string" && question.trim()
           ? ` with focus on: ${question.trim()}`
           : ""
       }.\n\nDataset:\n${rawData}\n\nExtract up to 4 numeric KPIs, 1 chart series (up to 10 points with short labels and numeric values), a short summary, and 4 actionable insights. ${languageInstruction(language)}`,
-      generation_config: { thinking_level: "low" },
       store: false,
       response_format: {
         type: "text",
@@ -961,9 +1104,16 @@ app.post("/api/data-analyze", async (req: Request, res: Response) => {
           required: ["title", "summary", "kpis", "chartTitle", "chartData", "insights"],
         },
       },
-    } as never);
+    });
 
-    const parsed = JSON.parse(interaction.output_text?.trim() || "{}");
+    const parsed = safeParseJson(interaction.output_text, {
+      title: "Tahlil natijasi",
+      summary: "",
+      kpis: [],
+      chartTitle: "Diagramma",
+      chartData: [],
+      insights: [],
+    });
     res.json(parsed);
   } catch (err) {
     const info = extractErrorInfo(err);
@@ -971,7 +1121,7 @@ app.post("/api/data-analyze", async (req: Request, res: Response) => {
   }
 });
 
-// 10. Goal & Task Roadmap Planner endpoint (Free)
+// 10. Goal & Task Roadmap Planner endpoint
 app.post("/api/planner", async (req: Request, res: Response) => {
   const { goal, timeframe, language } = req.body ?? {};
   const goalText = typeof goal === "string" ? goal.trim().slice(0, 1200) : "";
@@ -981,12 +1131,12 @@ app.post("/api/planner", async (req: Request, res: Response) => {
   }
 
   try {
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
+    const interaction = await createFastInteraction({
+      model: "gemini-3.5-flash-lite",
+      generation_config: { thinking_level: "minimal" },
       input: `Create a practical, step-by-step action plan for this goal: "${goalText}". Timeframe: ${
         typeof timeframe === "string" && timeframe.trim() ? timeframe.trim() : "30 days"
       }. Organize into 3-4 clear phases with 3-5 concrete tasks each. ${languageInstruction(language)}`,
-      generation_config: { thinking_level: "low" },
       store: false,
       response_format: {
         type: "text",
@@ -1023,9 +1173,13 @@ app.post("/api/planner", async (req: Request, res: Response) => {
           required: ["title", "overview", "phases"],
         },
       },
-    } as never);
+    });
 
-    const parsed = JSON.parse(interaction.output_text?.trim() || "{}");
+    const parsed = safeParseJson(interaction.output_text, {
+      title: goalText,
+      overview: "",
+      phases: [],
+    });
     res.json(parsed);
   } catch (err) {
     const info = extractErrorInfo(err);
@@ -1033,7 +1187,7 @@ app.post("/api/planner", async (req: Request, res: Response) => {
   }
 });
 
-// 11. Study Studio: Quiz, Flashcards & Lesson Notes endpoint (Pro)
+// 11. Study Studio: Quiz, Flashcards & Lesson Notes endpoint
 app.post("/api/study", async (req: Request, res: Response) => {
   const { topic, difficulty, count, language } = req.body ?? {};
   const topicText = typeof topic === "string" ? topic.trim().slice(0, 12000) : "";
@@ -1045,12 +1199,12 @@ app.post("/api/study", async (req: Request, res: Response) => {
   const qCount = Math.min(10, Math.max(3, Number(count) || 5));
 
   try {
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
+    const interaction = await createFastInteraction({
+      model: "gemini-3.5-flash-lite",
+      generation_config: { thinking_level: "minimal" },
       input: `Create a concise study kit from this topic or notes:\n"${topicText}"\nDifficulty: ${
         typeof difficulty === "string" ? difficulty : "medium"
       }. Include a crisp summary, ${qCount} multiple-choice quiz questions (4 options each, 0-based correctIndex, short explanation), and 6 flashcards (front/back). ${languageInstruction(language)}`,
-      generation_config: { thinking_level: "low" },
       store: false,
       response_format: {
         type: "text",
@@ -1091,9 +1245,14 @@ app.post("/api/study", async (req: Request, res: Response) => {
           required: ["title", "summary", "quiz", "flashcards"],
         },
       },
-    } as never);
+    });
 
-    const parsed = JSON.parse(interaction.output_text?.trim() || "{}");
+    const parsed = safeParseJson(interaction.output_text, {
+      title: topicText.slice(0, 80),
+      summary: "",
+      quiz: [],
+      flashcards: [],
+    });
     res.json(parsed);
   } catch (err) {
     const info = extractErrorInfo(err);
@@ -1101,7 +1260,7 @@ app.post("/api/study", async (req: Request, res: Response) => {
   }
 });
 
-// 12. Prompt & Business Idea Lab endpoint (Ultra)
+// 12. Prompt & Business Idea Lab endpoint
 app.post("/api/lab", async (req: Request, res: Response) => {
   const { mode, input, persona, language } = req.body ?? {};
   const text = typeof input === "string" ? input.trim().slice(0, 6000) : "";
@@ -1122,11 +1281,11 @@ app.post("/api/lab", async (req: Request, res: Response) => {
   }
 
   try {
-    const interaction = await ai.interactions.create({
-      model: mode === "business" ? "gemini-4-hydrogen" : "gemini-helium",
+    const interaction = await createFastInteraction({
+      model: "gemini-3.5-flash-lite",
+      generation_config: { thinking_level: "minimal" },
       input: text,
       system_instruction: systemInstruction,
-      generation_config: { thinking_level: "low" },
       store: false,
     });
     res.json({ text: interaction.output_text || "" });
@@ -1320,6 +1479,10 @@ app.post("/api/payments/create-checkout", async (req: Request, res: Response) =>
       err instanceof Error ? err.message : "To'lov sessiyasini yaratishda xatolik.";
     res.status(502).json({ error: message.slice(0, 240) });
   }
+});
+
+app.all("/api/*", (req: Request, res: Response) => {
+  res.status(404).json({ error: `API yo'li topilmadi: ${req.path}` });
 });
 
 async function startServer() {

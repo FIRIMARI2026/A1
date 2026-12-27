@@ -2,6 +2,7 @@ import { useState } from "react";
 import { CheckSquare, Download, Loader2, Square, Target } from "lucide-react";
 import type { AppLanguage } from "../types";
 import { downloadTextFile } from "../lib/files";
+import { postJson } from "../lib/api";
 
 interface PlannerStudioProps {
   language: AppLanguage;
@@ -39,14 +40,23 @@ export function PlannerStudio({ language }: PlannerStudioProps) {
     setIsLoading(true);
     setDoneIds({});
     try {
-      const resp = await fetch("/api/planner", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ goal: g, timeframe, language }),
+      const data = await postJson<Partial<RoadmapResult>>("/api/planner", {
+        goal: g,
+        timeframe,
+        language,
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Reja tuzishda xatolik.");
-      setRoadmap(data as RoadmapResult);
+      const phases = Array.isArray(data.phases)
+        ? data.phases.map((ph) => ({
+            name: ph?.name || "Bosqich",
+            duration: ph?.duration || "",
+            tasks: Array.isArray(ph?.tasks) ? ph.tasks : [],
+          }))
+        : [];
+      setRoadmap({
+        title: data.title || g,
+        overview: data.overview || "",
+        phases,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Server xatoligi.");
     } finally {

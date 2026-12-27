@@ -5,11 +5,9 @@ import {
   deleteDoc,
   doc,
   getDoc,
-  getDocFromServer,
   getDocs,
   getFirestore,
   limit,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -80,16 +78,7 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, "test", "connection"));
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message.includes("the client is offline")
-    ) {
-      console.error("Please check your Firebase configuration.");
-    }
-  }
+  return;
 }
 void testConnection();
 
@@ -329,22 +318,23 @@ export async function loadConversationsFromCloud(
     const q = query(
       collection(db, path),
       where("ownerId", "==", uid),
-      orderBy("updatedAt", "desc"),
-      limit(40)
+      limit(100)
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data() as {
-        title?: string;
-        updatedAt?: Timestamp;
-      };
-      return {
-        id: d.id,
-        title: data.title || "Suhbat",
-        messages: [],
-        updatedAt: data.updatedAt?.toMillis?.() || Date.now(),
-      };
-    });
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as {
+          title?: string;
+          updatedAt?: Timestamp;
+        };
+        return {
+          id: d.id,
+          title: data.title || "Suhbat",
+          messages: [],
+          updatedAt: data.updatedAt?.toMillis?.() || Date.now(),
+        };
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -359,27 +349,28 @@ export async function loadMessagesFromCloud(
     const q = query(
       collection(db, path),
       where("ownerId", "==", uid),
-      orderBy("createdAt", "asc"),
-      limit(120)
+      limit(200)
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data() as {
-        role?: "user" | "assistant";
-        text?: string;
-        thought?: string;
-        model?: AeroXModelId;
-        createdAt?: Timestamp;
-      };
-      return {
-        id: d.id,
-        role: data.role === "assistant" ? "assistant" : "user",
-        text: data.text || "",
-        thought: data.thought || undefined,
-        model: data.model || undefined,
-        createdAt: data.createdAt?.toMillis?.() || Date.now(),
-      };
-    });
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as {
+          role?: "user" | "assistant";
+          text?: string;
+          thought?: string;
+          model?: AeroXModelId;
+          createdAt?: Timestamp;
+        };
+        return {
+          id: d.id,
+          role: data.role === "assistant" ? ("assistant" as const) : ("user" as const),
+          text: data.text || "",
+          thought: data.thought || undefined,
+          model: data.model || undefined,
+          createdAt: data.createdAt?.toMillis?.() || Date.now(),
+        };
+      })
+      .sort((a, b) => a.createdAt - b.createdAt);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }

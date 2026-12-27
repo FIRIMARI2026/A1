@@ -3,6 +3,7 @@ import { Check, Copy, Loader2, PenLine, Volume2 } from "lucide-react";
 import type { AppLanguage } from "../types";
 import { UI_COPY } from "../i18n";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { postJson } from "../lib/api";
 
 interface WriterStudioProps {
   language: AppLanguage;
@@ -58,20 +59,14 @@ export function WriterStudio({ language }: WriterStudioProps) {
     setError(null);
     setIsLoading(true);
     try {
-      const resp = await fetch("/api/writer", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          task: mode === "translate" ? "translate" : writeTask,
-          text: sourceText,
-          targetLang,
-          tone,
-          length,
-          language,
-        }),
+      const data = await postJson<{ text?: string }>("/api/writer", {
+        task: mode === "translate" ? "translate" : writeTask,
+        text: sourceText,
+        targetLang,
+        tone,
+        length,
+        language,
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Bajarishda xatolik.");
       setOutputText(data.text || "");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Server xatoligi.");
@@ -84,19 +79,18 @@ export function WriterStudio({ language }: WriterStudioProps) {
     if (!outputText.trim() || isSpeaking) return;
     setIsSpeaking(true);
     try {
-      const resp = await fetch("/api/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJson<{ audioBase64?: string; mimeType?: string }>(
+        "/api/tts",
+        {
           mode: "single",
           text: outputText.slice(0, 1800),
           voice: "Kore",
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Ovoz xatosi.");
+        }
+      );
+      if (!data.audioBase64) throw new Error("Audio yaratilmadi.");
       const audio = new Audio(`data:${data.mimeType || "audio/wav"};base64,${data.audioBase64}`);
       audio.onended = () => setIsSpeaking(false);
+      audio.onerror = () => setIsSpeaking(false);
       await audio.play();
     } catch {
       setIsSpeaking(false);

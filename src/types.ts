@@ -1,3 +1,6 @@
+import heroBackdropDark from "./assets/images/aerox_backdrop_dark_1798361040315.jpg";
+import heroBackdropLight from "./assets/images/aerox_backdrop_light_1798361040952.jpg";
+
 export type AppLanguage = "uz" | "en" | "ru";
 
 export type StudioView =
@@ -111,7 +114,5 @@ export const AEROX_MODELS: ModelOption[] = [
   },
 ];
 
-export const HERO_BACKDROP_DARK =
-  "/src/assets/images/aerox_backdrop_dark_1798361040315.jpg";
-export const HERO_BACKDROP_LIGHT =
-  "/src/assets/images/aerox_backdrop_light_1798361040952.jpg";
+export const HERO_BACKDROP_DARK = heroBackdropDark;
+export const HERO_BACKDROP_LIGHT = heroBackdropLight;

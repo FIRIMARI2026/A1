@@ -16,6 +16,7 @@ import {
 import type { AeroXModelId, AppLanguage } from "../types";
 import { UI_COPY } from "../i18n";
 import { downloadTextFile, extractHtmlCodeBlock } from "../lib/files";
+import { readJsonSafe } from "../lib/api";
 
 interface CodeStudioProps {
   language: AppLanguage;
@@ -28,7 +29,7 @@ export function CodeStudio({ language, code, onCodeChange }: CodeStudioProps) {
   const [prompt, setPrompt] = useState("");
   const [viewMode, setViewMode] = useState<"split" | "code" | "preview">("split");
   const [viewport, setViewport] = useState<"desktop" | "tablet" | "mobile">("desktop");
-  const [model, setModel] = useState<AeroXModelId>("gemini-4-hydrogen");
+  const [model, setModel] = useState<AeroXModelId>("gemini-3.5-flash-lite");
   const [isGenerating, setIsGenerating] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -44,6 +45,16 @@ export function CodeStudio({ language, code, onCodeChange }: CodeStudioProps) {
     const controller = new AbortController();
     abortRef.current = controller;
     let rawStream = "";
+    let timedOut = false;
+    let idleTimer: number | undefined;
+    const resetIdleTimer = () => {
+      if (idleTimer !== undefined) window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 45000);
+    };
+    resetIdleTimer();
 
     try {
       const resp = await fetch("/api/code", {
@@ -59,39 +70,46 @@ export function CodeStudio({ language, code, onCodeChange }: CodeStudioProps) {
       });
 
       if (!resp.ok || !resp.body) {
-        const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.error || "Kod yaratishda xatolik.");
+        const errData = await readJsonSafe<{ error?: string }>(resp).catch(() => ({} as { error?: string }));
+        throw new Error(errData.error || `Kod yaratishda xatolik (${resp.status}).`);
       }
 
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
 
+      const handleBlock = (rawBlock: string) => {
+        const line = rawBlock.split("\n").find((l) => l.startsWith("data: "));
+        if (!line) return;
+        let payload: { type?: string; text?: string; message?: string };
+        try {
+          payload = JSON.parse(line.slice(6).trim());
+        } catch {
+          return;
+        }
+        if (payload.type === "delta" && payload.text) {
+          rawStream += payload.text;
+          const extracted = extractHtmlCodeBlock(rawStream);
+          if (extracted) onCodeChange(extracted);
+        } else if (payload.type === "error") {
+          throw new Error(payload.message || "Xatolik yuz berdi.");
+        }
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        resetIdleTimer();
         buffer += decoder.decode(value, { stream: true });
         const blocks = buffer.split("\n\n");
         buffer = blocks.pop() || "";
-
         for (const block of blocks) {
-          const line = block.split("\n").find((l) => l.startsWith("data: "));
-          if (!line) continue;
-          try {
-            const payload = JSON.parse(line.slice(6).trim());
-            if (payload.type === "delta" && payload.text) {
-              rawStream += payload.text;
-              const extracted = extractHtmlCodeBlock(rawStream);
-              if (extracted) onCodeChange(extracted);
-            } else if (payload.type === "error") {
-              throw new Error(payload.message || "Xatolik yuz berdi.");
-            }
-          } catch (innerErr) {
-            if (innerErr instanceof Error && innerErr.message && !innerErr.message.includes("JSON")) {
-              throw innerErr;
-            }
-          }
+          handleBlock(block);
         }
+      }
+
+      if (buffer.trim()) {
+        handleBlock(buffer);
       }
 
       const finalExtracted = extractHtmlCodeBlock(rawStream);
@@ -99,12 +117,21 @@ export function CodeStudio({ language, code, onCodeChange }: CodeStudioProps) {
         onCodeChange(finalExtracted);
       } else if (rawStream.trim().startsWith("<")) {
         onCodeChange(rawStream.trim());
+      } else if (!rawStream.trim()) {
+        throw new Error("Javob bo'sh keldi. Iltimos, qayta urinib ko'ring.");
       }
     } catch (err) {
-      if ((err as Error)?.name !== "AbortError") {
-        setError(err instanceof Error ? err.message : "Kod yaratib bo'lmadi.");
+      if ((err as Error)?.name !== "AbortError" || timedOut) {
+        setError(
+          timedOut
+            ? "Kod yaratish vaqti tugadi. Qayta urinib ko'ring."
+            : err instanceof Error
+            ? err.message
+            : "Kod yaratib bo'lmadi."
+        );
       }
     } finally {
+      if (idleTimer !== undefined) window.clearTimeout(idleTimer);
       setIsGenerating(false);
       abortRef.current = null;
     }

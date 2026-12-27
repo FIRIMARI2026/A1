@@ -7,6 +7,7 @@ import {
   RotateCw,
 } from "lucide-react";
 import type { AppLanguage } from "../types";
+import { postJson } from "../lib/api";
 
 interface StudyStudioProps {
   language: AppLanguage;
@@ -44,14 +45,25 @@ export function StudyStudio({ language }: StudyStudioProps) {
     setCardIdx(0);
     setFlipped(false);
     try {
-      const resp = await fetch("/api/study", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ topic, difficulty, count, language }),
+      const data = await postJson<Partial<StudyResult>>("/api/study", {
+        topic,
+        difficulty,
+        count,
+        language,
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Yaratishda xatolik.");
-      setResult(data as StudyResult);
+      setResult({
+        title: data.title || topic.slice(0, 80),
+        summary: data.summary || "",
+        quiz: Array.isArray(data.quiz)
+          ? data.quiz.map((q) => ({
+              question: q?.question || "",
+              options: Array.isArray(q?.options) ? q.options : [],
+              correctIndex: typeof q?.correctIndex === "number" ? q.correctIndex : 0,
+              explanation: q?.explanation || "",
+            }))
+          : [],
+        flashcards: Array.isArray(data.flashcards) ? data.flashcards : [],
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Server xatoligi.");
     } finally {

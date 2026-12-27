@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from "firebase/auth";
 import {
   AudioWaveform,
@@ -106,6 +106,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [studioCode, setStudioCode] = useState("");
+  const cloudConvIdsRef = useRef<Set<string>>(new Set());
 
   const t = UI_COPY[language];
   const isOwner = Boolean(
@@ -163,6 +164,7 @@ export default function App() {
         setProfileLoaded(true);
 
         const cloudConvs = await loadConversationsFromCloud(firebaseUser.uid);
+        cloudConvIdsRef.current = new Set(cloudConvs.map((c) => c.id));
         const fresh = createEmptyConversation();
         if (cloudConvs.length > 0) {
           setConversations([fresh, ...cloudConvs]);
@@ -184,7 +186,7 @@ export default function App() {
   useEffect(() => {
     if (!user || !activeId || loadedMsgIds[activeId]) return;
     const conv = conversations.find((c) => c.id === activeId);
-    if (!conv || conv.messages.length > 0) {
+    if (!conv || conv.messages.length > 0 || !cloudConvIdsRef.current.has(activeId)) {
       setLoadedMsgIds((prev) => ({ ...prev, [activeId]: true }));
       return;
     }
@@ -272,6 +274,7 @@ export default function App() {
       void (async () => {
         try {
           await upsertConversationInCloud(user.uid, convId, title, nextCount);
+          cloudConvIdsRef.current.add(convId);
           await saveMessageToCloud(user.uid, convId, userMsg);
           await saveMessageToCloud(user.uid, convId, assistantMsg);
         } catch (err) {

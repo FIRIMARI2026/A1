@@ -15,6 +15,7 @@ import {
 import type { AppLanguage } from "../types";
 import { UI_COPY } from "../i18n";
 import { blobToBase64, downloadBase64File } from "../lib/files";
+import { postJson } from "../lib/api";
 
 interface VoiceStudioProps {
   language: AppLanguage;
@@ -64,6 +65,7 @@ export function VoiceStudio({ language }: VoiceStudioProps) {
     },
   ]);
   const [podcastAudio, setPodcastAudio] = useState<string | null>(null);
+  const [podcastMime, setPodcastMime] = useState("audio/wav");
   const [isWritingScript, setIsWritingScript] = useState(false);
 
   // Transcribe state
@@ -83,18 +85,16 @@ export function VoiceStudio({ language }: VoiceStudioProps) {
     setError(null);
     setIsLoading(true);
     try {
-      const resp = await fetch("/api/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJson<{ audioBase64?: string; mimeType?: string }>(
+        "/api/tts",
+        {
           mode: "single",
           text: ttsText,
           voice,
           style,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Ovoz yaratishda xatolik.");
+        }
+      );
+      if (!data.audioBase64) throw new Error("Audio yaratilmadi.");
       setAudioBase64(data.audioBase64);
       setAudioMime(data.mimeType || "audio/wav");
     } catch (err) {
@@ -109,13 +109,10 @@ export function VoiceStudio({ language }: VoiceStudioProps) {
     setError(null);
     setIsWritingScript(true);
     try {
-      const resp = await fetch("/api/podcast-script", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ topic, speakerA, speakerB, language }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Ssenariy yozishda xatolik.");
+      const data = await postJson<{ dialogue?: DialogueLine[] }>(
+        "/api/podcast-script",
+        { topic, speakerA, speakerB, language }
+      );
       if (Array.isArray(data.dialogue) && data.dialogue.length > 0) {
         setDialogue(data.dialogue);
       }
@@ -131,21 +128,21 @@ export function VoiceStudio({ language }: VoiceStudioProps) {
     setError(null);
     setIsLoading(true);
     try {
-      const resp = await fetch("/api/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJson<{ audioBase64?: string; mimeType?: string }>(
+        "/api/tts",
+        {
           mode: "podcast",
           dialogue,
           speakers: [
             { name: speakerA, voice: voiceA },
             { name: speakerB, voice: voiceB },
           ],
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Podcast yaratishda xatolik.");
+        },
+        45000
+      );
+      if (!data.audioBase64) throw new Error("Podcast audio yaratilmadi.");
       setPodcastAudio(data.audioBase64);
+      setPodcastMime(data.mimeType || "audio/wav");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Xatolik yuz berdi.");
     } finally {
@@ -159,16 +156,10 @@ export function VoiceStudio({ language }: VoiceStudioProps) {
     setRecordedFileName(label);
     try {
       const base64 = await blobToBase64(blob);
-      const resp = await fetch("/api/transcribe", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          data: base64,
-          mimeType: blob.type || "audio/webm",
-        }),
+      const data = await postJson<{ text?: string }>("/api/transcribe", {
+        data: base64,
+        mimeType: blob.type || "audio/webm",
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Matnga aylantirishda xatolik.");
       setTranscript(data.text || "");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Xatolik yuz berdi.");
@@ -499,13 +490,13 @@ export function VoiceStudio({ language }: VoiceStudioProps) {
               <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center gap-3">
                 <audio
                   controls
-                  src={`data:audio/wav;base64,${podcastAudio}`}
+                  src={`data:${podcastMime};base64,${podcastAudio}`}
                   className="flex-1 w-full"
                 />
                 <button
                   type="button"
                   onClick={() =>
-                    downloadBase64File("aerox-podcast.wav", podcastAudio, "audio/wav")
+                    downloadBase64File("aerox-podcast.wav", podcastAudio, podcastMime)
                   }
                   className="inline-flex items-center justify-center gap-1.5 h-10 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium hover:border-[#2563EB] cursor-pointer whitespace-nowrap"
                 >

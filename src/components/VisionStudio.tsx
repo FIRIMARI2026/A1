@@ -17,6 +17,7 @@ import {
   readFileAsAttachment,
 } from "../lib/files";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { postJson } from "../lib/api";
 
 interface VisionStudioProps {
   language: AppLanguage;
@@ -28,7 +29,7 @@ export function VisionStudio({ language }: VisionStudioProps) {
   const t = UI_COPY[language];
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [mode, setMode] = useState<VisionMode>("general");
-  const [model, setModel] = useState<AeroXModelId>("gemini-helium");
+  const [model, setModel] = useState<AeroXModelId>("gemini-3.5-flash-lite");
   const [prompt, setPrompt] = useState("");
   const [result, setResult] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -63,29 +64,23 @@ export function VisionStudio({ language }: VisionStudioProps) {
     setIsLoading(true);
 
     try {
-      const resp = await fetch("/api/analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt,
-          mode,
-          model,
-          language,
-          attachments: attachments.map((a) => ({
-            name: a.name,
-            mimeType: a.mimeType,
-            data: a.data,
-            kind: a.kind,
-            textContent: a.textContent,
-          })),
-        }),
+      const data = await postJson<{ text?: string }>("/api/analyze", {
+        prompt,
+        mode,
+        model,
+        language,
+        attachments: attachments.map((a) => ({
+          name: a.name,
+          mimeType: a.mimeType,
+          data: a.data,
+          kind: a.kind,
+          textContent: a.textContent,
+        })),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Tahlil qilishda xatolik.");
 
       if (mode === "json") {
         try {
-          setResult(JSON.stringify(JSON.parse(data.text), null, 2));
+          setResult(JSON.stringify(JSON.parse(data.text || ""), null, 2));
         } catch {
           setResult(data.text || "");
         }
@@ -125,6 +120,7 @@ export function VisionStudio({ language }: VisionStudioProps) {
             onChange={(e) => setModel(e.target.value as AeroXModelId)}
             className="h-9 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#12151C] px-3 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer self-start"
           >
+            <option value="gemini-3.5-flash-lite">AeroX Tez</option>
             <option value="gemini-helium">AeroX Standart</option>
             <option value="gemini-4-hydrogen">AeroX Kuchli</option>
           </select>

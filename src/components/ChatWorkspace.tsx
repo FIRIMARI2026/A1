@@ -46,6 +46,7 @@ import {
 } from "../lib/files";
 import { AeroXLogo } from "./AeroXLogo";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { readJsonSafe } from "../lib/api";
 
 interface ChatWorkspaceProps {
   language: AppLanguage;
@@ -451,10 +452,10 @@ export function ChatWorkspace({
               mimeType: blob.type || "audio/webm",
             }),
           });
-          const data = await resp.json();
+          const data = await readJsonSafe<{ text?: string; error?: string }>(resp);
           if (!resp.ok) throw new Error(data.error || "Ovozni tanishda xato.");
           if (data.text) {
-            setInput((prev) => (prev ? `${prev} ${data.text}` : data.text));
+            setInput((prev) => (prev ? `${prev} ${data.text}` : data.text!));
           }
         } catch (err) {
           showError(err instanceof Error ? err.message : "Ovozni tanib bo'lmadi.");
@@ -492,8 +493,14 @@ export function ChatWorkspace({
           style: "Clear, calm, natural assistant",
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Ovoz yaratishda xatolik.");
+      const data = await readJsonSafe<{
+        audioBase64?: string;
+        mimeType?: string;
+        error?: string;
+      }>(resp);
+      if (!resp.ok || !data.audioBase64) {
+        throw new Error(data.error || "Ovoz yaratishda xatolik.");
+      }
       const audio = new Audio(`data:${data.mimeType || "audio/wav"};base64,${data.audioBase64}`);
       audioPlayerRef.current = audio;
       setSpeakingMsgId(msg.id);
@@ -1010,7 +1017,6 @@ export function ChatWorkspace({
                   {AEROX_MODELS.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.shortLabel}
-                      {m.id === "gemini-4-hydrogen" && !isUltra ? " (Ultra)" : ""}
                     </option>
                   ))}
                 </select>
@@ -1045,13 +1051,7 @@ export function ChatWorkspace({
                     setUseSearch(next);
                     if (next) setUseMaps(false);
                   }}
-                  title={
-                    !hasResearchAccess
-                      ? language === "uz"
-                        ? "Ultra yoki Tadqiqot (80 token) bilan ochiladi"
-                        : "Requires Ultra or Research unlock"
-                      : t.webSearch
-                  }
+                  title={t.webSearch}
                   className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     useSearch && hasResearchAccess
                       ? "bg-[#2563EB]/12 text-[#2563EB] dark:bg-[#3B82F6]/20 dark:text-[#60A5FA]"
@@ -1074,13 +1074,7 @@ export function ChatWorkspace({
                     setUseMaps(next);
                     if (next) setUseSearch(false);
                   }}
-                  title={
-                    !hasResearchAccess
-                      ? language === "uz"
-                        ? "Ultra yoki Tadqiqot (80 token) bilan ochiladi"
-                        : "Requires Ultra or Research unlock"
-                      : t.mapsSearch
-                  }
+                  title={t.mapsSearch}
                   className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     useMaps && hasResearchAccess
                       ? "bg-[#2563EB]/12 text-[#2563EB] dark:bg-[#3B82F6]/20 dark:text-[#60A5FA]"

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Briefcase, Check, Copy, Loader2, UserCog, Wand2 } from "lucide-react";
 import type { AppLanguage } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { postJson } from "../lib/api";
 
 interface PromptLabStudioProps {
   language: AppLanguage;
@@ -30,13 +31,12 @@ export function PromptLabStudio({ language }: PromptLabStudioProps) {
     setError(null);
     setIsLoading(true);
     try {
-      const resp = await fetch("/api/lab", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode, input, persona, language }),
+      const data = await postJson<{ text?: string }>("/api/lab", {
+        mode,
+        input,
+        persona,
+        language,
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Bajarishda xatolik.");
       setOutput(data.text || "");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Server xatoligi.");
