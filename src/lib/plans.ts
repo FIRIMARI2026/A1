@@ -23,6 +23,7 @@ export const PLAN_RANK: Record<PlanId, number> = {
 
 export const STUDIO_REQUIRED_PLAN: Record<StudioView, PlanId> = {
   chat: "free",
+  design: "free",
   writer: "free",
   planner: "free",
   code: "free",
@@ -36,6 +37,7 @@ export const STUDIO_REQUIRED_PLAN: Record<StudioView, PlanId> = {
 
 export const STUDIO_TOKEN_COST: Record<StudioView, number> = {
   chat: 0,
+  design: 0,
   writer: 0,
   planner: 0,
   study: 0,

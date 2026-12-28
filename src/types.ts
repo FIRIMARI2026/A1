@@ -5,6 +5,7 @@ export type AppLanguage = "uz" | "en" | "ru";
 
 export type StudioView =
   | "chat"
+  | "design"
   | "code"
   | "vision"
   | "voice"
@@ -21,6 +22,8 @@ export type AeroXModelId =
   | "gemini-3.5-flash-lite";
 
 export type ThinkingLevel = "minimal" | "low" | "medium" | "high";
+
+export type ReasoningMode = "minimal" | "fast" | "deep";
 
 export interface Attachment {
   id: string;
@@ -58,8 +61,11 @@ export interface ChatMessage {
   sources?: GroundedSource[];
   places?: GroundedPlace[];
   model?: AeroXModelId;
+  mode?: ReasoningMode;
   createdAt: number;
   isError?: boolean;
+  isOffline?: boolean;
+  interrupted?: boolean;
 }
 
 export interface Conversation {
@@ -68,6 +74,7 @@ export interface Conversation {
   messages: ChatMessage[];
   updatedAt: number;
   pinned?: boolean;
+  projectId?: string;
 }
 
 export interface ModelOption {

@@ -3,9 +3,13 @@ import { onAuthStateChanged, signInWithPopup, signOut, type User } from "firebas
 import {
   AudioWaveform,
   BarChart3,
+  Brain,
   Code2,
   Download,
+  FileCode2,
   FileSearch,
+  FileText,
+  FolderPlus,
   Globe,
   GraduationCap,
   Loader2,
@@ -13,9 +17,13 @@ import {
   Menu,
   MessageSquare,
   Moon,
+  Palette,
   PenLine,
+  Pin,
   Plus,
+  Printer,
   Search,
+  Share2,
   Sun,
   Target,
   Trash2,
@@ -30,7 +38,38 @@ import {
   type StudioView,
 } from "./types";
 import { UI_COPY } from "./i18n";
-import { downloadTextFile } from "./lib/files";
+import {
+  exportChatAsMarkdown,
+  exportChatAsPdf,
+  exportChatAsTxt,
+  exportChatAsWord,
+  shareChatText,
+} from "./lib/exportChat";
+import {
+  AEROX_PERSONAS,
+  buildMemoryPrompt,
+  loadActivePersona,
+  loadChatMetaMap,
+  loadUserMemory,
+  saveActivePersona,
+  saveChatMetaMap,
+  saveUserMemory,
+  type ChatMeta,
+  type PersonaId,
+  type UserMemoryData,
+} from "./lib/personas";
+import {
+  buildProjectMemoryPrompt,
+  loadActiveProjectId,
+  loadProjects,
+  saveActiveProjectId,
+  saveProjects,
+  type AeroXProject,
+} from "./lib/projects";
+import {
+  cacheConversationsLocally,
+  loadCachedConversations,
+} from "./lib/offlineEngine";
 import {
   auth,
   deleteConversationFromCloud,
@@ -46,6 +85,7 @@ import { OWNER_EMAIL } from "./lib/plans";
 import { AeroXLogo } from "./components/AeroXLogo";
 import { AuthGate } from "./components/AuthGate";
 import { ChatWorkspace } from "./components/ChatWorkspace";
+import { DesignStudio } from "./components/DesignStudio";
 import { CodeStudio } from "./components/CodeStudio";
 import { VisionStudio } from "./components/VisionStudio";
 import { VoiceStudio } from "./components/VoiceStudio";
@@ -55,16 +95,21 @@ import { DataStudio } from "./components/DataStudio";
 import { PlannerStudio } from "./components/PlannerStudio";
 import { StudyStudio } from "./components/StudyStudio";
 import { PromptLabStudio } from "./components/PromptLabStudio";
+import { PWAInstallButton } from "./components/PWAInstallButton";
+import { OfflineIndicator } from "./components/OfflineIndicator";
+import { MemoryModal } from "./components/MemoryModal";
+import { LiveVoiceModal } from "./components/LiveVoiceModal";
 
 const THEME_KEY = "aerox_theme_v1";
 const LANG_KEY = "aerox_lang_v1";
 
-function createEmptyConversation(): Conversation {
+function createEmptyConversation(projectId?: string): Conversation {
   return {
     id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     title: "Yangi suhbat",
     messages: [],
     updatedAt: Date.now(),
+    projectId: projectId && projectId !== "all" && projectId !== "pinned" ? projectId : undefined,
   };
 }
 
@@ -98,15 +143,61 @@ export default function App() {
 
   const [view, setView] = useState<StudioView>("chat");
   const [model, setModel] = useState<AeroXModelId>("gemini-3.5-flash-lite");
-  const [conversations, setConversations] = useState<Conversation[]>(() => [
-    createEmptyConversation(),
-  ]);
+  const [conversations, setConversations] = useState<Conversation[]>(() => {
+    const cached = loadCachedConversations();
+    if (cached.length > 0) return cached;
+    return [createEmptyConversation()];
+  });
   const [activeId, setActiveId] = useState<string>("");
   const [loadedMsgIds, setLoadedMsgIds] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [studioCode, setStudioCode] = useState("");
+  const [projects, setProjects] = useState<AeroXProject[]>(() => loadProjects());
+  const [activeProjectFilter, setActiveProjectFilter] = useState<string>(() =>
+    loadActiveProjectId()
+  );
+  const [chatMetaMap, setChatMetaMap] = useState<Record<string, ChatMeta & { projectId?: string }>>(
+    () => loadChatMetaMap()
+  );
+  const [personaId, setPersonaId] = useState<PersonaId>(() => loadActivePersona());
+  const [userMemory, setUserMemory] = useState<UserMemoryData>(() => loadUserMemory());
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryInitialTab, setMemoryInitialTab] = useState<"memory" | "projects" | "telegram">("projects");
+  const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [shareToast, setShareToast] = useState<string | null>(null);
+  const [prefillPrompt, setPrefillPrompt] = useState<string | null>(null);
   const cloudConvIdsRef = useRef<Set<string>>(new Set());
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const activePersona =
+    AEROX_PERSONAS.find((p) => p.id === personaId) || AEROX_PERSONAS[0];
+  const memoryPromptStr = useMemo(() => buildMemoryPrompt(userMemory), [userMemory]);
+
+  const activeProject = useMemo(() => {
+    if (activeProjectFilter === "all" || activeProjectFilter === "pinned") {
+      return null;
+    }
+    return projects.find((p) => p.id === activeProjectFilter) || null;
+  }, [projects, activeProjectFilter]);
+
+  const activeConversation = useMemo(() => {
+    return conversations.find((c) => c.id === activeId) || conversations[0];
+  }, [conversations, activeId]);
+
+  const convProject = useMemo(() => {
+    const pid =
+      chatMetaMap[activeConversation?.id || ""]?.projectId ||
+      activeConversation?.projectId ||
+      activeProject?.id;
+    return pid ? projects.find((p) => p.id === pid) || null : null;
+  }, [activeConversation, chatMetaMap, activeProject, projects]);
+
+  const projectMemoryStr = useMemo(
+    () => buildProjectMemoryPrompt(convProject),
+    [convProject]
+  );
 
   const t = UI_COPY[language];
   const isOwner = Boolean(
@@ -114,6 +205,18 @@ export default function App() {
   );
   const displayFirstName =
     user?.displayName?.trim() || user?.email?.split("@")[0] || "";
+
+  // Close export menu safely via document click listener (no blocking fixed backdrop!)
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [exportOpen]);
 
   // Apply theme
   useEffect(() => {
@@ -133,6 +236,13 @@ export default function App() {
       // ignore
     }
   }, [language]);
+
+  // Mirror conversations locally for instant offline access
+  useEffect(() => {
+    if (conversations.length > 0) {
+      cacheConversationsLocally(conversations);
+    }
+  }, [conversations]);
 
   // Firebase Auth listener
   useEffect(() => {
@@ -165,10 +275,19 @@ export default function App() {
 
         const cloudConvs = await loadConversationsFromCloud(firebaseUser.uid);
         cloudConvIdsRef.current = new Set(cloudConvs.map((c) => c.id));
+        const cached = loadCachedConversations();
+        const cachedById = new Map(cached.map((c) => [c.id, c]));
+        const merged = cloudConvs.map((c) => {
+          const hit = cachedById.get(c.id);
+          return hit && hit.messages.length > 0 ? { ...c, messages: hit.messages } : c;
+        });
         const fresh = createEmptyConversation();
-        if (cloudConvs.length > 0) {
-          setConversations([fresh, ...cloudConvs]);
-          setActiveId(cloudConvs[0].id);
+        if (merged.length > 0) {
+          setConversations([fresh, ...merged]);
+          setActiveId(merged[0].id);
+        } else if (cached.length > 0) {
+          setConversations([fresh, ...cached.filter((c) => c.messages.length > 0)]);
+          setActiveId(cached[0].id);
         } else {
           setConversations([fresh]);
           setActiveId(fresh.id);
@@ -213,19 +332,56 @@ export default function App() {
     };
   }, [user, activeId, loadedMsgIds, conversations]);
 
-  const activeConversation = useMemo(() => {
-    return (
-      conversations.find((c) => c.id === activeId) || conversations[0]
-    );
-  }, [conversations, activeId]);
-
   const filteredConversations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return conversations
       .filter((c) => c.messages.length > 0 || c.id === activeId)
       .filter((c) => !q || c.title.toLowerCase().includes(q))
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [conversations, searchQuery, activeId]);
+      .filter((c) => {
+        const meta = chatMetaMap[c.id];
+        if (activeProjectFilter === "all") return true;
+        if (activeProjectFilter === "pinned") return Boolean(meta?.pinned);
+        const convPid = meta?.projectId || c.projectId;
+        return convPid === activeProjectFilter;
+      })
+      .sort((a, b) => {
+        const pa = chatMetaMap[a.id]?.pinned ? 1 : 0;
+        const pb = chatMetaMap[b.id]?.pinned ? 1 : 0;
+        if (pa !== pb) return pb - pa;
+        return b.updatedAt - a.updatedAt;
+      });
+  }, [conversations, searchQuery, activeId, activeProjectFilter, chatMetaMap]);
+
+  const updateChatMeta = (
+    id: string,
+    patch: Partial<ChatMeta & { projectId?: string }>
+  ) => {
+    setChatMetaMap((prev) => {
+      const next = { ...prev, [id]: { ...prev[id], ...patch } };
+      saveChatMetaMap(next);
+      return next;
+    });
+  };
+
+  const handleSaveProjects = (next: AeroXProject[]) => {
+    setProjects(next);
+    saveProjects(next);
+  };
+
+  const handleProjectFilterChange = (nextId: string) => {
+    setActiveProjectFilter(nextId);
+    saveActiveProjectId(nextId);
+  };
+
+  const handlePersonaChange = (next: PersonaId) => {
+    setPersonaId(next);
+    saveActivePersona(next);
+  };
+
+  const handleSaveMemory = (next: UserMemoryData) => {
+    setUserMemory(next);
+    saveUserMemory(next);
+  };
 
   const handleSignIn = async () => {
     setAuthError(null);
@@ -266,6 +422,7 @@ export default function App() {
   const handlePersistTurn = useCallback(
     (userMsg: ChatMessage, assistantMsg: ChatMessage) => {
       if (!user || !activeConversation) return;
+      if (assistantMsg.isOffline) return; // Keep offline fallback answers local
       const convId = activeConversation.id;
       const title =
         userMsg.text.trim().slice(0, 44) || activeConversation.title || "Suhbat";
@@ -286,14 +443,16 @@ export default function App() {
   );
 
   const handleNewChat = () => {
-    const existingEmpty = conversations.find((c) => c.messages.length === 0);
-    if (existingEmpty) {
-      setActiveId(existingEmpty.id);
-    } else {
-      const next = createEmptyConversation();
-      setConversations((prev) => [next, ...prev]);
-      setActiveId(next.id);
+    const targetProjectId =
+      activeProjectFilter !== "all" && activeProjectFilter !== "pinned"
+        ? activeProjectFilter
+        : undefined;
+    const fresh = createEmptyConversation(targetProjectId);
+    if (targetProjectId) {
+      updateChatMeta(fresh.id, { projectId: targetProjectId });
     }
+    setConversations((prev) => [fresh, ...prev]);
+    setActiveId(fresh.id);
     setView("chat");
     setSidebarOpen(false);
   };
@@ -341,12 +500,16 @@ export default function App() {
     });
   };
 
-  const handleExportChat = () => {
+  const handleShareChat = async () => {
     if (!activeConversation || activeConversation.messages.length === 0) return;
-    const md = activeConversation.messages
-      .map((m) => `### ${m.role === "user" ? "Siz" : "AeroX"}\n\n${m.text}`)
-      .join("\n\n---\n\n");
-    downloadTextFile("aerox-suhbat.md", md, "text/markdown");
+    setExportOpen(false);
+    const res = await shareChatText(activeConversation);
+    if (res === "copied") {
+      setShareToast(
+        language === "uz" ? "Suhbat nusxalandi" : language === "ru" ? "Скопировано" : "Copied"
+      );
+      window.setTimeout(() => setShareToast(null), 2000);
+    }
   };
 
   const handlePreviewHtml = (html: string) => {
@@ -354,13 +517,20 @@ export default function App() {
     setView("code");
   };
 
+  const openMemoryModal = (tab: "memory" | "projects" | "telegram") => {
+    setMemoryInitialTab(tab);
+    setMemoryOpen(true);
+    setSidebarOpen(false);
+  };
+
   const navItems: Array<{ id: StudioView; icon: typeof MessageSquare }> = [
     { id: "chat", icon: MessageSquare },
-    { id: "writer", icon: PenLine },
-    { id: "planner", icon: Target },
     { id: "code", icon: Code2 },
+    { id: "design", icon: Palette },
     { id: "vision", icon: FileSearch },
     { id: "voice", icon: AudioWaveform },
+    { id: "writer", icon: PenLine },
+    { id: "planner", icon: Target },
     { id: "data", icon: BarChart3 },
     { id: "study", icon: GraduationCap },
     { id: "research", icon: Globe },
@@ -393,14 +563,14 @@ export default function App() {
       {/* Mobile Sidebar Backdrop */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 z-30 bg-black/50 backdrop-blur-[1px] lg:hidden"
+          className="fixed inset-0 z-40 bg-black/50 backdrop-blur-[1px] lg:hidden"
           onClick={() => setSidebarOpen(false)}
         />
       )}
 
       {/* Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-[268px] shrink-0 flex flex-col border-r border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#101319] transition-transform duration-200 lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 w-[274px] shrink-0 flex flex-col border-r border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#101319] transition-transform duration-200 lg:static lg:translate-x-0 ${
           sidebarOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
@@ -438,7 +608,7 @@ export default function App() {
         </div>
 
         {/* Studio Navigation */}
-        <nav className="px-2.5 space-y-0.5 shrink-0 max-h-[42dvh] overflow-y-auto">
+        <nav className="px-2.5 space-y-0.5 shrink-0 max-h-[34dvh] overflow-y-auto">
           {navItems.map(({ id, icon: Icon }) => {
             const active = view === id;
             return (
@@ -449,7 +619,7 @@ export default function App() {
                   setView(id);
                   setSidebarOpen(false);
                 }}
-                className={`w-full min-h-[38px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                className={`w-full min-h-[36px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   active
                     ? "bg-[#2563EB]/10 text-[#2563EB] dark:bg-[#3B82F6]/15 dark:text-[#60A5FA]"
                     : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/60"
@@ -462,9 +632,65 @@ export default function App() {
           })}
         </nav>
 
-        {/* Chat History */}
-        <div className="flex-1 min-h-0 flex flex-col mt-3 border-t border-slate-200/80 dark:border-slate-800/80 pt-3">
-          <div className="px-3 mb-2">
+        {/* Loyihalar + Chat History + Pins */}
+        <div className="flex-1 min-h-0 flex flex-col mt-2.5 border-t border-slate-200/80 dark:border-slate-800/80 pt-2.5">
+          <div className="px-3 mb-2 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                {language === "uz" ? "Loyihalar" : language === "ru" ? "Проекты" : "Projects"}
+              </span>
+              <button
+                type="button"
+                onClick={() => openMemoryModal("projects")}
+                title="Loyiha xotirasini boshqarish"
+                className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#2563EB] hover:underline cursor-pointer"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span>{language === "uz" ? "Boshqarish" : "Manage"}</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5 no-scrollbar">
+              <button
+                type="button"
+                onClick={() => handleProjectFilterChange("all")}
+                className={`px-2 py-1 rounded-md text-[10.5px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeProjectFilter === "all"
+                    ? "bg-[#2563EB]/12 text-[#2563EB] dark:bg-[#3B82F6]/20 dark:text-[#60A5FA]"
+                    : "text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800/60"
+                }`}
+              >
+                {language === "uz" ? "Hammasi" : language === "ru" ? "Все" : "All"}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleProjectFilterChange("pinned")}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeProjectFilter === "pinned"
+                    ? "bg-[#2563EB]/12 text-[#2563EB] dark:bg-[#3B82F6]/20 dark:text-[#60A5FA]"
+                    : "text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800/60"
+                }`}
+              >
+                <Pin className="w-2.5 h-2.5" />
+                <span>{language === "uz" ? "Sevimli" : language === "ru" ? "Важные" : "Pinned"}</span>
+              </button>
+              {projects.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => handleProjectFilterChange(p.id)}
+                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10.5px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    activeProjectFilter === p.id
+                      ? "bg-[#2563EB]/12 text-[#2563EB] dark:bg-[#3B82F6]/20 dark:text-[#60A5FA]"
+                      : "text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800/60"
+                  }`}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: p.color }} />
+                  <span>{p.name}</span>
+                </button>
+              ))}
+            </div>
+
             <div className="flex items-center gap-2 rounded-lg bg-slate-100 dark:bg-[#181C25] px-2.5 h-8">
               <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <input
@@ -485,10 +711,13 @@ export default function App() {
               filteredConversations.map((conv) => {
                 const isActive =
                   view === "chat" && conv.id === activeConversation?.id;
+                const meta = chatMetaMap[conv.id];
+                const projId = meta?.projectId || conv.projectId;
+                const proj = projId ? projects.find((p) => p.id === projId) : undefined;
                 return (
                   <div
                     key={conv.id}
-                    className={`group flex items-center justify-between gap-1 rounded-lg px-2.5 py-2 text-xs transition-colors ${
+                    className={`group flex items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors ${
                       isActive
                         ? "bg-slate-200/70 dark:bg-[#1B202B] text-slate-900 dark:text-white font-medium"
                         : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/50"
@@ -501,18 +730,42 @@ export default function App() {
                         setView("chat");
                         setSidebarOpen(false);
                       }}
-                      className="flex-1 min-w-0 text-left truncate cursor-pointer"
+                      className="flex-1 min-w-0 flex items-center gap-1.5 text-left truncate cursor-pointer"
                     >
-                      {conv.title}
+                      {meta?.pinned ? (
+                        <Pin className="w-3 h-3 text-[#2563EB] shrink-0 fill-current" />
+                      ) : proj ? (
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: proj.color }}
+                        />
+                      ) : null}
+                      <span className="truncate">{conv.title}</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteChat(conv.id)}
-                      title={t.deleteChat}
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-red-500/15 hover:text-red-500 transition-opacity cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateChatMeta(conv.id, { pinned: !meta?.pinned })
+                        }
+                        title="Pin"
+                        className={`p-1 rounded hover:bg-blue-500/15 hover:text-[#2563EB] cursor-pointer ${
+                          meta?.pinned
+                            ? "text-[#2563EB]"
+                            : "text-slate-400 sm:opacity-0 sm:group-hover:opacity-100"
+                        }`}
+                      >
+                        <Pin className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteChat(conv.id)}
+                        title={t.deleteChat}
+                        className="p-1 rounded text-slate-400 sm:opacity-0 sm:group-hover:opacity-100 hover:bg-red-500/15 hover:text-red-500 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
                   </div>
                 );
               })
@@ -520,8 +773,24 @@ export default function App() {
           </div>
         </div>
 
-        {/* User Profile + Language + Theme */}
-        <div className="p-3 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2.5 shrink-0">
+        {/* PWA Install + Memory + User Profile */}
+        <div className="p-3 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2 shrink-0">
+          <PWAInstallButton language={language} />
+
+          <button
+            type="button"
+            onClick={() => openMemoryModal("projects")}
+            className="w-full min-h-[36px] inline-flex items-center gap-2 px-3 rounded-xl bg-slate-100 dark:bg-[#181C25] hover:bg-slate-200/80 dark:hover:bg-[#1F2532] text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+          >
+            <Brain className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+            <span className="truncate">
+              {language === "uz"
+                ? "Loyihalar xotirasi & Telegram"
+                : language === "ru"
+                ? "Память проектов и Telegram"
+                : "Project Memory & Telegram"}
+            </span>
+          </button>
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               {user.photoURL ? (
@@ -593,8 +862,8 @@ export default function App() {
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col h-dvh">
-        {/* Top Bar */}
-        <header className="h-14 shrink-0 flex items-center justify-between gap-3 px-3 sm:px-6 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/85 dark:bg-[#0B0D11]/90 backdrop-blur-sm">
+        {/* Top Bar — relative z-30 keeps dropdown cleanly above main content */}
+        <header className="relative z-30 h-14 shrink-0 flex items-center justify-between gap-3 px-3 sm:px-6 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/85 dark:bg-[#0B0D11]/90 backdrop-blur-sm">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
@@ -608,6 +877,19 @@ export default function App() {
               <span className="font-display text-sm font-semibold text-slate-900 dark:text-white whitespace-nowrap shrink-0">
                 {t.nav[view]}
               </span>
+              {view === "chat" && convProject && (
+                <button
+                  type="button"
+                  onClick={() => openMemoryModal("projects")}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#181C25] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                >
+                  <span
+                    className="w-1.5 h-1.5 rounded-full"
+                    style={{ backgroundColor: convProject.color }}
+                  />
+                  <span>{convProject.name}</span>
+                </button>
+              )}
               <span aria-hidden="true" className="hidden sm:inline text-slate-400">
                 ·
               </span>
@@ -617,29 +899,91 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <div className="hidden sm:block">
+              <PWAInstallButton language={language} compact />
+            </div>
 
             {view === "chat" &&
               activeConversation &&
               activeConversation.messages.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleExportChat}
-                  className="hidden sm:inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300 hover:border-[#2563EB]/60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{t.exportChat}</span>
-                </button>
+                <div className="relative" ref={exportMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => setExportOpen((v) => !v)}
+                    className="inline-flex items-center gap-1.5 h-8 px-2.5 sm:px-3 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300 hover:border-[#2563EB]/60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">{t.exportChat}</span>
+                  </button>
+                  {exportOpen && (
+                    <div className="absolute right-0 mt-1.5 w-48 z-50 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#141821] shadow-xl p-1.5 space-y-0.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExportOpen(false);
+                          exportChatAsPdf(activeConversation);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <Printer className="w-3.5 h-3.5 text-[#2563EB]" />
+                        <span>PDF (chop etish)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExportOpen(false);
+                          exportChatAsMarkdown(activeConversation);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <FileCode2 className="w-3.5 h-3.5 text-emerald-500" />
+                        <span>Markdown (.md)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExportOpen(false);
+                          exportChatAsTxt(activeConversation);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-cyan-500" />
+                        <span>Oddiy matn (.txt)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExportOpen(false);
+                          exportChatAsWord(activeConversation);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-indigo-500" />
+                        <span>Word (.doc)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleShareChat()}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <Share2 className="w-3.5 h-3.5 text-amber-500" />
+                        <span>Ulashish / Nusxa</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
           </div>
         </header>
 
         {/* Active Studio Viewport */}
-        <main className="flex-1 min-h-0 overflow-hidden pb-14 md:pb-0">
+        <main className="flex-1 min-h-0 overflow-hidden pb-[calc(3.5rem+env(safe-area-inset-bottom))] md:pb-0">
           {view === "chat" && (
             <ChatWorkspace
               language={language}
               messages={activeConversation?.messages || []}
+              allConversations={conversations}
               model={model}
               onModelChange={setModel}
               onUpdateMessages={handleUpdateMessages}
@@ -649,10 +993,23 @@ export default function App() {
               isDark={isDark}
               isUltra={true}
               hasResearchAccess={true}
-              userName={displayFirstName}
+              userName={userMemory.name.trim() || displayFirstName}
               isOwner={isOwner}
+              personaId={personaId}
+              personaPrompt={activePersona.prompt}
+              userMemory={memoryPromptStr}
+              projectName={convProject?.name}
+              projectColor={convProject?.color}
+              projectMemory={projectMemoryStr}
+              prefillPrompt={prefillPrompt}
+              onClearPrefill={() => setPrefillPrompt(null)}
+              onPersonaChange={handlePersonaChange}
+              onOpenView={(v) => setView(v)}
+              onOpenLiveVoice={() => setLiveVoiceOpen(true)}
+              onOpenMemory={() => openMemoryModal("projects")}
             />
           )}
+          {view === "design" && <DesignStudio language={language} />}
           {view === "writer" && <WriterStudio language={language} />}
           {view === "planner" && <PlannerStudio language={language} />}
           {view === "code" && (
@@ -671,12 +1028,12 @@ export default function App() {
         </main>
 
         {/* Mobile Bottom Thumb Navigation Bar */}
-        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-20 grid grid-cols-5 h-14 pb-[env(safe-area-inset-bottom)] border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#101319]/95 backdrop-blur-md">
+        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-20 grid grid-cols-5 h-[calc(3.5rem+env(safe-area-inset-bottom))] pb-[env(safe-area-inset-bottom)] border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#101319]/95 backdrop-blur-md">
           {(
             [
               { id: "chat", icon: MessageSquare },
               { id: "code", icon: Code2 },
-              { id: "vision", icon: FileSearch },
+              { id: "design", icon: Palette },
               { id: "voice", icon: AudioWaveform },
             ] as Array<{ id: StudioView; icon: typeof MessageSquare }>
           ).map(({ id, icon: Icon }) => {
@@ -707,6 +1064,61 @@ export default function App() {
           </button>
         </nav>
       </div>
+
+      {/* Share toast */}
+      {shareToast && (
+        <div className="fixed top-16 right-4 z-[70] pointer-events-none rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-3.5 py-2 text-xs font-semibold shadow-lg">
+          {shareToast}
+        </div>
+      )}
+
+      {/* Offline banner + notes/templates drawer */}
+      <OfflineIndicator
+        language={language}
+        onUseTemplate={(tplPrompt) => {
+          setView("chat");
+          setPrefillPrompt(tplPrompt);
+        }}
+      />
+
+      {/* Project Memory, Global Memory & Telegram Modal */}
+      <MemoryModal
+        open={memoryOpen}
+        language={language}
+        memory={userMemory}
+        projects={projects}
+        activeProjectId={activeProjectFilter}
+        initialTab={memoryInitialTab}
+        onSaveMemory={handleSaveMemory}
+        onSaveProjects={handleSaveProjects}
+        onClose={() => setMemoryOpen(false)}
+      />
+
+      {/* Live Voice Conversation Modal */}
+      <LiveVoiceModal
+        open={liveVoiceOpen}
+        language={language}
+        personaPrompt={activePersona.prompt}
+        userMemory={[projectMemoryStr, memoryPromptStr].filter(Boolean).join("\n")}
+        onClose={() => setLiveVoiceOpen(false)}
+        onTurnComplete={(userText, aiText) => {
+          const uMsg: ChatMessage = {
+            id: `u-v-${Date.now()}`,
+            role: "user",
+            text: userText,
+            createdAt: Date.now(),
+          };
+          const aMsg: ChatMessage = {
+            id: `a-v-${Date.now() + 1}`,
+            role: "assistant",
+            text: aiText,
+            model,
+            createdAt: Date.now() + 1,
+          };
+          handleUpdateMessages((prev) => [...prev, uMsg, aMsg]);
+          handlePersistTurn(uMsg, aMsg);
+        }}
+      />
     </div>
   );
 }

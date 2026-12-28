@@ -10,6 +10,12 @@
 @layer base {
   html {
     font-family: var(--font-sans);
+    -webkit-text-size-adjust: 100%;
+    overflow-x: clip;
+  }
+
+  body {
+    overflow-x: clip;
   }
 
   h1, h2, h3, .font-display {
@@ -43,12 +49,18 @@
   font-size: 0.9375rem;
   line-height: 1.65;
   overflow-wrap: anywhere;
+  max-width: 100%;
 }
 .aerox-prose > *:first-child {
   margin-top: 0;
 }
 .aerox-prose > *:last-child {
   margin-bottom: 0;
+}
+.aerox-prose img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.75rem;
 }
 .aerox-prose h1,
 .aerox-prose h2,
@@ -60,9 +72,9 @@
   margin-bottom: 0.5em;
   letter-spacing: -0.015em;
 }
-.aerox-prose h1 { font-size: 1.375rem; }
-.aerox-prose h2 { font-size: 1.175rem; }
-.aerox-prose h3 { font-size: 1.05rem; }
+.aerox-prose h1 { font-size: clamp(1.25rem, 3vw, 1.4rem); }
+.aerox-prose h2 { font-size: clamp(1.1rem, 2.4vw, 1.2rem); }
+.aerox-prose h3 { font-size: clamp(1rem, 2vw, 1.07rem); }
 .aerox-prose p { margin: 0.65em 0; }
 .aerox-prose ul,
 .aerox-prose ol {
@@ -89,24 +101,67 @@
 }
 .aerox-prose table {
   width: 100%;
+  min-width: 280px;
   border-collapse: collapse;
-  margin: 0.9em 0;
+  margin: 0;
   font-size: 0.875rem;
   font-variant-numeric: tabular-nums;
 }
 .aerox-prose th,
 .aerox-prose td {
-  padding: 0.5rem 0.7rem;
+  padding: 0.55rem 0.75rem;
   border-bottom: 1px solid rgba(148, 163, 184, 0.24);
   text-align: left;
+  white-space: nowrap;
+}
+.aerox-prose tr:last-child td {
+  border-bottom: 0;
 }
 .aerox-prose th {
   font-weight: 600;
+  background: rgba(100, 116, 139, 0.08);
 }
 .aerox-prose hr {
   margin: 1.1em 0;
   border: 0;
   border-top: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+/* KaTeX math & chemistry formula polish (responsive across mobile & desktop) */
+.aerox-prose .katex {
+  font-size: 1.04em;
+  color: inherit;
+  line-height: 1.25;
+}
+.aerox-prose .katex-display {
+  display: block;
+  margin: 0.85em 0;
+  padding: 0.65rem 0.85rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  border-radius: 0.75rem;
+  background: rgba(100, 116, 139, 0.07);
+  -webkit-overflow-scrolling: touch;
+}
+.dark .aerox-prose .katex-display {
+  background: rgba(148, 163, 184, 0.08);
+}
+.aerox-prose .katex-display > .katex {
+  display: inline-block;
+  text-align: center;
+  min-width: min-content;
+}
+
+@media (max-width: 640px) {
+  .aerox-prose {
+    font-size: 0.92rem;
+    line-height: 1.62;
+  }
+  .aerox-prose .katex-display {
+    padding: 0.55rem 0.65rem;
+    font-size: 0.95em;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -115,3 +170,12 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+

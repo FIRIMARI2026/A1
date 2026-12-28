@@ -4,6 +4,12 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
+import {
+  CALCULATE_TOOL_DECLARATION,
+  detectDirectMathResult,
+  evaluateMathExpression,
+  isMathHeavyQuery,
+} from "./lib/mathEngine";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -350,11 +356,15 @@ app.post("/api/chat", async (req: Request, res: Response) => {
     history,
     model: requestedModel,
     thinkingLevel: requestedThinking,
+    deepAnalysis,
     useSearch,
     useMaps,
     coords,
     attachments,
     systemPrompt,
+    personaPrompt,
+    userMemory,
+    projectMemory,
     language,
   } = req.body ?? {};
 
@@ -365,8 +375,19 @@ app.post("/api/chat", async (req: Request, res: Response) => {
     return;
   }
 
-  const model = resolveModel(requestedModel, "gemini-3.5-flash-lite");
-  const thinkingLevel = resolveThinkingLevel(model, requestedThinking);
+  const isDeep = Boolean(deepAnalysis);
+  const model = resolveModel(
+    requestedModel,
+    isDeep ? "gemini-4-hydrogen" : "gemini-3.5-flash-lite"
+  );
+  const thinkingLevel = resolveThinkingLevel(
+    model,
+    isDeep ? "high" : requestedThinking
+  );
+
+  const isMathQuery = isMathHeavyQuery(messageText);
+  const directMath = isMathQuery ? detectDirectMathResult(messageText) : null;
+  const canUseCalcTool = isMathQuery && !useMaps;
 
   const tools: Array<Record<string, unknown>> = [];
   if (useMaps) {
@@ -382,16 +403,21 @@ app.post("/api/chat", async (req: Request, res: Response) => {
       mapTool.longitude = coords.longitude;
     }
     tools.push(mapTool);
-  } else if (useSearch) {
-    tools.push({ type: "google_search" });
-    tools.push({ type: "url_context" });
-  } else if (/https?:\/\/\S+/i.test(messageText)) {
-    tools.push({ type: "url_context" });
+  } else {
+    if (useSearch) {
+      tools.push({ type: "google_search" });
+      tools.push({ type: "url_context" });
+    } else if (/https?:\/\/\S+/i.test(messageText)) {
+      tools.push({ type: "url_context" });
+    }
+    if (canUseCalcTool) {
+      tools.push(CALCULATE_TOOL_DECLARATION);
+    }
   }
 
   const inputSteps: Array<Record<string, unknown>> = [];
   if (Array.isArray(history)) {
-    for (const turn of history.slice(-10) as HistoryTurn[]) {
+    for (const turn of history.slice(-12) as HistoryTurn[]) {
       if (!turn || typeof turn.text !== "string" || !turn.text.trim()) continue;
       if (turn.role === "user") {
         inputSteps.push({
@@ -411,11 +437,37 @@ app.post("/api/chat", async (req: Request, res: Response) => {
   inputSteps.push({ type: "user_input", content: currentBlocks });
 
   const defaultSys = [
-    "You are AeroX, a flagship, ultra-capable, modern all-in-one AI assistant.",
+    "You are AeroX, a flagship, production-grade AI engineering assistant.",
     "ONLY when the user specifically asks who created/made/built you (e.g., 'seni kim yaratgan?', 'who created you?', 'кто тебя создал?'), answer concisely that you were created by the AeroX team (in Uzbek: 'Meni AeroX jamoasi yaratgan.'). Do not bring up who created you unless asked.",
-    "Respond rapidly, clearly, and directly with well-structured Markdown headings, concise bullets, and runnable code blocks when helpful.",
-    "When writing complete standalone HTML/SVG/CSS/JS widgets, put them in a single ```html code block so the user can launch them in Live Preview.",
+    "ANTI-HALLUCINATION & TYPO CLARIFICATION: Never guess, fabricate, or invent facts, numbers, APIs, citations, or meanings for unclear words/typos/incomplete fragments. If a word, term, or request is ambiguous or looks like a typo, politely ask for clarification first (in Uzbek: 'Buni nazarda tutdingizmi: ...?', in Russian: 'Вы имели в виду: ...?', in English: 'Did you mean: ...?') instead of inventing an answer. If something is uncertain or unverified, explicitly state what is uncertain.",
+    "LANGUAGE & SPELLING CHECK: Before outputting, silently proofread your response for spelling, grammar, suffixes, and natural phrasing. When writing in Uzbek (Latin script), strictly check o'/g' apostrophes (o'zbek, bo'lishi, to'g'ri, g'oya), correct suffixes (-ning, -da, -ga, -dan, - bilan), and clean, natural technical terminology.",
+    "ACCURACY: Double-check all math calculations, physics/chemistry equations, units, balanced reactions, facts, and code carefully before answering.",
+    isDeep
+      ? "DEEP ANALYSIS MODE ACTIVE: Plan your solution carefully before answering. Break down the problem, verify assumptions, double-check edge cases, units, and arithmetic step by step, and present a clear, verified final answer with concise reasoning."
+      : "",
+    canUseCalcTool
+      ? "EXACT MATH VERIFICATION: You have the `calculate` tool backed by a 64-digit BigNumber calculator (mathjs). For EVERY numerical computation (arithmetic, powers, roots, percentages, logarithms, trigonometry, unit conversions, derivatives, or checking equation roots), you MUST call `calculate` instead of doing mental math, and report the EXACT result returned by the tool. Double-check large-number scale words (10^6 = million, 10^9 = milliard/billion, 10^12 = trillion, 10^15 = kvadrillion, 10^18 = kvintillion)."
+      : "",
+    directMath?.ok
+      ? `PRE-VERIFIED EXACT RESULT (64-digit BigNumber): ${directMath.expression} = ${directMath.result}. Always use this exact verified answer.`
+      : "",
+    "FORMULAS & MATH: Always write mathematical, physics, and chemical formulas in valid LaTeX so they render beautifully with KaTeX — use inline $...$ (e.g., $H_2O$, $H_2/O_2$, $CH_4$, $E = mc^2$) and block $$...$$ on separate lines for multi-step or important equations. Use \\text{...} for upright chemical element symbols when helpful, never leave unclosed $ delimiters, and never write broken plain-text formulas.",
+    "INTERACTIVE VISUALS & ENGINEERING DIAGRAMS: (1) For math function graphs, emit a fenced ```plot JSON block like {\"title\":\"y = x^2 - 4x + 3\",\"expressions\":[\"x^2 - 4*x + 3\"],\"xMin\":-4,\"xMax\":8}. (2) For numeric comparisons/statistics, emit a fenced ```chart JSON block like {\"type\":\"bar\",\"title\":\"...\",\"data\":[{\"label\":\"A\",\"value\":12}]}. Types: bar, line, area, pie. (3) For flowcharts/architectures, use a fenced ```mermaid block. (4) For physics free-body diagrams, math geometry, spacecraft propulsion/orbits, or electronics circuit schematics, emit a clean, self-contained labeled ```svg block (<svg viewBox=\"0 0 560 300\" ...>...</svg>) with clear shapes, arrows, crisp dark-friendly colors (#60A5FA, #34D399, #FBBF24, #F8FAFC on transparent/dark bg #0F172A), and readable labels.",
+    useSearch
+      ? "WEB GROUNDING: Use verified information from Google Search results and keep facts strictly aligned with sources."
+      : "",
+    "Respond rapidly, clearly, and directly with well-structured Markdown headings, concise bullets, clean tables, and runnable code blocks when helpful.",
+    "When writing complete standalone HTML/CSS/JS widgets, put them in a single ```html code block so the user can launch them in Live Preview.",
     languageInstruction(language),
+    typeof personaPrompt === "string" && personaPrompt.trim()
+      ? `Active persona role: ${personaPrompt.trim().slice(0, 800)}`
+      : "",
+    typeof projectMemory === "string" && projectMemory.trim()
+      ? `Active project long-term memory (strictly respect its tech stack, decisions, and context): ${projectMemory.trim().slice(0, 1600)}`
+      : "",
+    typeof userMemory === "string" && userMemory.trim()
+      ? `Persistent user memory (respect naturally without repeating verbatim): ${userMemory.trim().slice(0, 1200)}`
+      : "",
     typeof systemPrompt === "string" && systemPrompt.trim()
       ? `Additional user instructions: ${systemPrompt.trim().slice(0, 1200)}`
       : "",
@@ -437,6 +489,15 @@ app.post("/api/chat", async (req: Request, res: Response) => {
       clientClosed = true;
     }
   });
+  const keepAliveTimer = setInterval(() => {
+    if (!clientClosed && !res.writableEnded) {
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        clientClosed = true;
+      }
+    }
+  }, 8000);
 
   const buildPayload = (
     targetModel: string,
@@ -484,6 +545,137 @@ app.post("/api/chat", async (req: Request, res: Response) => {
   };
 
   try {
+    const sourceMap = new Map<string, GroundedSource>();
+    const placeMap = new Map<string, GroundedPlace>();
+
+    // For math-heavy queries, execute deterministic tool-calling loop with our
+    // 64-digit BigNumber mathjs calculator before sending the verified answer.
+    if (canUseCalcTool) {
+      let runningSteps: Array<Record<string, unknown>> = [...inputSteps];
+      let activeTools: Array<Record<string, unknown>> = [...tools];
+      let activeModel = model;
+      let finalInteraction: { output_text?: string; steps?: unknown[] } | null = null;
+
+      try {
+        for (let round = 0; round < 5; round++) {
+          if (clientClosed) break;
+          const turnPayload: Record<string, unknown> = {
+            model: activeModel,
+            input: runningSteps,
+            system_instruction: defaultSys,
+            tools: activeTools,
+            store: false,
+          };
+          if (thinkingLevel && activeModel === model) {
+            turnPayload.generation_config = { thinking_level: thinkingLevel };
+          } else {
+            turnPayload.generation_config = { thinking_level: "minimal" };
+          }
+
+          const hasWebTools = activeTools.some(
+            (t) => t.type === "google_search" || t.type === "url_context"
+          );
+          let interaction: {
+            output_text?: string;
+            steps?: Array<Record<string, unknown>>;
+          };
+          try {
+            interaction = (await createFastInteraction(
+              turnPayload,
+              hasWebTools ? 9000 : 12000
+            )) as {
+              output_text?: string;
+              steps?: Array<Record<string, unknown>>;
+            };
+          } catch (roundErr) {
+            if (hasWebTools) {
+              // If web search stalled on a math question, drop web tools and answer accurately with the calculator
+              activeTools = [CALCULATE_TOOL_DECLARATION];
+              activeModel = "gemini-3.5-flash-lite";
+              interaction = (await createFastInteraction(
+                {
+                  ...turnPayload,
+                  model: activeModel,
+                  tools: activeTools,
+                  generation_config: { thinking_level: "minimal" },
+                },
+                14000
+              )) as {
+                output_text?: string;
+                steps?: Array<Record<string, unknown>>;
+              };
+            } else {
+              throw roundErr;
+            }
+          }
+          finalInteraction = interaction;
+
+          const steps = Array.isArray(interaction.steps) ? interaction.steps : [];
+          const functionCalls = steps.filter((s) => s?.type === "function_call");
+          if (functionCalls.length === 0) break;
+
+          const resultSteps = functionCalls.map((call) => {
+            const callArgs =
+              call.arguments && typeof call.arguments === "object"
+                ? (call.arguments as { expression?: string })
+                : {};
+            const output =
+              call.name === "calculate"
+                ? evaluateMathExpression(String(callArgs.expression || ""))
+                : { ok: false, error: `Unknown tool: ${String(call.name || "")}` };
+            return {
+              type: "function_result",
+              call_id: call.id,
+              name: call.name,
+              result: JSON.stringify(output),
+            };
+          });
+
+          runningSteps = [...runningSteps, ...steps, ...resultSteps];
+        }
+      } catch (mathErr) {
+        if (directMath?.ok) {
+          finalInteraction = {
+            output_text: `$$${directMath.expression} = ${directMath.result}$$`,
+          };
+        } else {
+          throw mathErr;
+        }
+      }
+
+      if (!clientClosed) {
+        const finalText =
+          finalInteraction?.output_text ||
+          (directMath?.ok ? `$$${directMath.expression} = ${directMath.result}$$` : "");
+        if (finalText) {
+          // Stream verified math answer smoothly in clean chunks so UI feels live
+          const chunkSize = 24;
+          for (let i = 0; i < finalText.length; i += chunkSize) {
+            if (clientClosed) break;
+            writeSse(res, { type: "delta", text: finalText.slice(i, i + chunkSize) });
+          }
+        }
+        if (finalInteraction?.steps) {
+          const extracted = extractSourcesAndPlaces(finalInteraction.steps);
+          for (const s of extracted.sources) {
+            if (!sourceMap.has(s.url)) sourceMap.set(s.url, s);
+          }
+          for (const p of extracted.places) {
+            if (!placeMap.has(p.url)) placeMap.set(p.url, p);
+          }
+        }
+        if (sourceMap.size > 0) {
+          writeSse(res, { type: "sources", sources: Array.from(sourceMap.values()) });
+        }
+        if (placeMap.size > 0) {
+          writeSse(res, { type: "places", places: Array.from(placeMap.values()) });
+        }
+        writeSse(res, { type: "done" });
+        res.end();
+      }
+      return;
+    }
+
     let stream: AsyncIterable<Record<string, unknown>>;
     try {
       stream = await openStreamWithTimeout(
@@ -508,42 +700,86 @@ app.post("/api/chat", async (req: Request, res: Response) => {
       }
     }
 
-    const sourceMap = new Map<string, GroundedSource>();
-    const placeMap = new Map<string, GroundedPlace>();
+    let emittedText = "";
+    const consumeStream = async (activeStream: AsyncIterable<Record<string, unknown>>) => {
+      for await (const rawEvent of activeStream) {
+        if (clientClosed) break;
+        const event = rawEvent as {
+          event_type?: string;
+          delta?: Record<string, unknown>;
+          interaction?: { steps?: unknown[] };
+        };
 
-    for await (const rawEvent of stream) {
-      if (clientClosed) break;
-      const event = rawEvent as {
-        event_type?: string;
-        delta?: Record<string, unknown>;
-        interaction?: { steps?: unknown[] };
-      };
+        if (event.event_type === "step.delta" && event.delta) {
+          const deltaType = event.delta.type;
+          if (deltaType === "text" && typeof event.delta.text === "string" && event.delta.text) {
+            emittedText += event.delta.text;
+            writeSse(res, { type: "delta", text: event.delta.text });
+          } else if (deltaType === "thought_summary") {
+            const content = event.delta.content;
+            if (content && typeof content === "object" && (content as { type?: string }).type === "text") {
+              const t = (content as { text?: string }).text;
+              if (t) writeSse(res, { type: "thought", text: t });
+            } else if (typeof event.delta.text === "string" && event.delta.text) {
+              writeSse(res, { type: "thought", text: event.delta.text });
+            }
+          } else if (deltaType === "text_annotation" && Array.isArray(event.delta.annotations)) {
+            for (const ann of event.delta.annotations as Array<Record<string, unknown>>) {
+              collectSourcesFromDeltaAnnotation(ann, sourceMap, placeMap);
+            }
+          }
+        } else if (event.event_type === "interaction.completed" && event.interaction?.steps) {
+          const extracted = extractSourcesAndPlaces(event.interaction.steps);
+          for (const s of extracted.sources) {
+            if (!sourceMap.has(s.url)) sourceMap.set(s.url, s);
+          }
+          for (const p of extracted.places) {
+            if (!placeMap.has(p.url)) placeMap.set(p.url, p);
+          }
+        }
+      }
+    };
 
-      if (event.event_type === "step.delta" && event.delta) {
-        const deltaType = event.delta.type;
-        if (deltaType === "text" && typeof event.delta.text === "string" && event.delta.text) {
-          writeSse(res, { type: "delta", text: event.delta.text });
-        } else if (deltaType === "thought_summary") {
-          const content = event.delta.content;
-          if (content && typeof content === "object" && (content as { type?: string }).type === "text") {
-            const t = (content as { text?: string }).text;
-            if (t) writeSse(res, { type: "thought", text: t });
-          } else if (typeof event.delta.text === "string" && event.delta.text) {
-            writeSse(res, { type: "thought", text: event.delta.text });
-          }
-        } else if (deltaType === "text_annotation" && Array.isArray(event.delta.annotations)) {
-          for (const ann of event.delta.annotations as Array<Record<string, unknown>>) {
-            collectSourcesFromDeltaAnnotation(ann, sourceMap, placeMap);
-          }
+    try {
+      await consumeStream(stream);
+    } catch (midStreamErr) {
+      // Seamless auto-continuation when upstream drops mid-answer
+      if (!clientClosed && emittedText.trim().length > 20) {
+        try {
+          const continuationSteps = [
+            ...inputSteps,
+            { type: "model_output", content: [{ type: "text", text: emittedText }] },
+            {
+              type: "user_input",
+              content: [
+                {
+                  type: "text",
+                  text: "Continue seamlessly from the exact character where you stopped. Do not repeat anything already written.",
+                },
+              ],
+            },
+          ];
+          const contStream = (await withTimeout(
+            ai.interactions.create({
+              model: "gemini-3.5-flash-lite",
+              input: continuationSteps,
+              system_instruction: defaultSys,
+              generation_config: { thinking_level: "minimal" },
+              stream: true,
+              store: false,
+            } as never),
+            16000,
+            "FIRST_CHUNK_TIMEOUT"
+          )) as unknown as AsyncIterable<Record<string, unknown>>;
+          await consumeStream(contStream);
+        } catch {
+          writeSse(res, {
+            type: "interrupted",
+            message: "Oqim uzilib qoldi — qisman javob saqlandi.",
+          });
         }
-      } else if (event.event_type === "interaction.completed" && event.interaction?.steps) {
-        const extracted = extractSourcesAndPlaces(event.interaction.steps);
-        for (const s of extracted.sources) {
-          if (!sourceMap.has(s.url)) sourceMap.set(s.url, s);
-        }
-        for (const p of extracted.places) {
-          if (!placeMap.has(p.url)) placeMap.set(p.url, p);
-        }
+      } else {
+        throw midStreamErr;
       }
     }
 
@@ -569,6 +805,8 @@ app.post("/api/chat", async (req: Request, res: Response) => {
       });
       res.end();
     }
+  } finally {
+    clearInterval(keepAliveTimer);
   }
 });
 
@@ -597,6 +835,15 @@ app.post("/api/code", async (req: Request, res: Response) => {
       clientClosed = true;
     }
   });
+  const keepAliveTimer = setInterval(() => {
+    if (!clientClosed && !res.writableEnded) {
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        clientClosed = true;
+      }
+    }
+  }, 8000);
 
   const userInput =
     typeof currentCode === "string" && currentCode.trim()
@@ -675,6 +922,8 @@ app.post("/api/code", async (req: Request, res: Response) => {
       writeSse(res, { type: "error", message: info.message });
       res.end();
     }
+  } finally {
+    clearInterval(keepAliveTimer);
   }
 });
 
@@ -1478,6 +1727,134 @@ app.post("/api/payments/create-checkout", async (req: Request, res: Response) =>
     const message =
       err instanceof Error ? err.message : "To'lov sessiyasini yaratishda xatolik.";
     res.status(502).json({ error: message.slice(0, 240) });
+  }
+});
+
+// 12. Vector Design / Logo / Poster Studio (included models, exports crisp SVG + PNG)
+app.post("/api/design", async (req: Request, res: Response) => {
+  const { prompt, style = "modern", aspectRatio = "1:1", palette = "blue", language } = req.body ?? {};
+  const promptText = typeof prompt === "string" ? prompt.trim() : "";
+  if (!promptText) {
+    res.status(400).json({ error: "Dizayn yoki rasm tavsifini kiriting." });
+    return;
+  }
+
+  const dimensions: Record<string, { w: number; h: number }> = {
+    "1:1": { w: 1024, h: 1024 },
+    "16:9": { w: 1280, h: 720 },
+    "9:16": { w: 720, h: 1280 },
+    "4:3": { w: 1024, h: 768 },
+  };
+  const dim = dimensions[String(aspectRatio)] || dimensions["1:1"];
+
+  try {
+    const interaction = (await createFastInteraction(
+      {
+        model: "gemini-3.5-flash-lite",
+        input: `Design request: ${promptText}\nStyle: ${String(style)}\nColor palette: ${String(palette)}\nCanvas: viewBox="0 0 ${dim.w} ${dim.h}" width="${dim.w}" height="${dim.h}".`,
+        system_instruction: [
+          "You are AeroX Visual Design Studio, a world-class vector illustrator, logo designer, and poster artist.",
+          `Return ONLY valid standalone SVG markup starting with <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim.w} ${dim.h}" width="${dim.w}" height="${dim.h}"> and ending with </svg>.`,
+          "Craft rich, layered, magazine-grade vector artwork using <defs>, linear/radial gradients, soft shadows, crisp geometric composition, clean typography (system sans-serif), balanced whitespace, and depth.",
+          "Do NOT include <script>, external href/images, or markdown code fences or commentary outside the SVG.",
+          languageInstruction(language),
+        ].join(" "),
+        generation_config: { thinking_level: "minimal" },
+        store: false,
+      },
+      25000
+    )) as { output_text?: string };
+
+    let raw = String(interaction.output_text || "").trim();
+    raw = raw.replace(/^```(?:svg|xml|html)?\s*/i, "").replace(/```\s*$/, "").trim();
+    const start = raw.indexOf("<svg");
+    const end = raw.lastIndexOf("</svg>");
+    if (start === -1 || end === -1) {
+      res.status(502).json({ error: "SVG dizayn yaratib bo'lmadi. Qayta urinib ko'ring." });
+      return;
+    }
+    let svg = raw.slice(start, end + 6);
+    // Sanitize: strip scripts, event handlers, and foreignObject
+    svg = svg
+      .replace(/<script[\s\S]*?<\/script>/gi, "")
+      .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "")
+      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+      .replace(/(?:xlink:)?href\s*=\s*["']\s*(?:javascript:|https?:|\/\/)[^"']*["']/gi, "");
+
+    res.json({ svg, width: dim.w, height: dim.h, aspectRatio: String(aspectRatio) });
+  } catch (err) {
+    const info = extractErrorInfo(err);
+    res.status(info.status).json({ error: info.message });
+  }
+});
+
+// 13. Optional Telegram Bot Webhook (configured server-side via TELEGRAM_BOT_TOKEN env var)
+app.get("/api/telegram/status", (_req: Request, res: Response) => {
+  res.json({ configured: Boolean(process.env.TELEGRAM_BOT_TOKEN) });
+});
+
+app.post("/api/telegram/webhook", async (req: Request, res: Response) => {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) {
+    res.status(503).json({ error: "TELEGRAM_BOT_TOKEN sozlanmagan." });
+    return;
+  }
+  const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
+  if (secret && req.headers["x-telegram-bot-api-secret-token"] !== secret) {
+    res.status(401).json({ error: "Noto'g'ri webhook token." });
+    return;
+  }
+
+  // Acknowledge Telegram promptly
+  const update = req.body ?? {};
+  const msg = update.message;
+  const chatId = msg?.chat?.id;
+  const text = typeof msg?.text === "string" ? msg.text.trim() : "";
+
+  if (!chatId || !text) {
+    res.json({ ok: true });
+    return;
+  }
+
+  try {
+    let replyText = "";
+    if (text === "/start") {
+      replyText = "Salom! Men AeroX — zamonaviy sun'iy intellekt yordamchiman. Savolingizni yozing!";
+    } else {
+      const directMath = isMathHeavyQuery(text) ? detectDirectMathResult(text) : null;
+      const interaction = (await createFastInteraction(
+        {
+          model: "gemini-3.5-flash-lite",
+          input: text,
+          system_instruction: [
+            "You are AeroX Telegram Bot. Give concise, helpful, accurate answers in Uzbek unless asked otherwise.",
+            "If specifically asked who created you, reply: 'Meni AeroX jamoasi yaratgan.'",
+            directMath?.ok ? `Exact verified math result: ${directMath.expression} = ${directMath.result}` : "",
+          ]
+            .filter(Boolean)
+            .join(" "),
+          generation_config: { thinking_level: "minimal" },
+          store: false,
+        },
+        15000
+      )) as { output_text?: string };
+      replyText =
+        interaction.output_text?.trim() ||
+        (directMath?.ok ? `${directMath.expression} = ${directMath.result}` : "Javob olinmadi.");
+    }
+
+    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: replyText.slice(0, 4000),
+      }),
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("Telegram webhook error:", err);
+    res.status(500).json({ ok: false });
   }
 });
 
